@@ -5,7 +5,7 @@ use std::{
 };
 
 use tracing::{error, error_span, subscriber::with_default, Event, Level, Metadata, Subscriber};
-use tracing_rewrite::EventFormatter;
+use tracing_rewrite::{EventFormatter, FixedEventFormatter};
 use tracing_subscriber::{
     fmt::{format::Writer, FmtContext, FormatEvent, FormatFields},
     registry::LookupSpan,
@@ -34,9 +34,9 @@ fn error_to_warn(metadata: &Metadata<'_>) -> Option<Level> {
     (*metadata.level() == Level::ERROR).then_some(Level::WARN)
 }
 
-/// Returns what `emit` prints without and with the wrapper
+/// Returns what `emit` prints without and with the wrapper, checking that both variants agree
 fn text(
-    check: impl Fn(&Metadata<'_>) -> Option<Level> + Send + Sync + 'static,
+    check: impl Fn(&Metadata<'_>) -> Option<Level> + Clone + Send + Sync + 'static,
     emit: impl Fn(),
 ) -> (String, String) {
     let output = Output::default();
@@ -53,9 +53,20 @@ fn text(
         .without_time()
         .with_ansi(false)
         .with_writer(move || writer.clone())
-        .map_event_format(|f| EventFormatter::new(f, check));
+        .map_event_format(|f| EventFormatter::new(f, check.clone()));
     with_default(builder.finish(), &emit);
-    (original, output.take())
+    let rewritten = output.take();
+
+    let writer = output.clone();
+    let builder = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .map_event_format(|f| FixedEventFormatter::<32, _, _>::new(f, check));
+    with_default(builder.finish(), &emit);
+    assert_eq!(output.take(), rewritten);
+
+    (original, rewritten)
 }
 
 #[derive(Debug)]
@@ -89,6 +100,8 @@ fn only_the_level_changes() {
             float = 1.5,
             ok = true,
             name = "bob",
+            bytes = &b"raw"[..],
+            empty = tracing::field::Empty,
             debug = ?Some("x"),
             display = %"y",
             err = &err as &dyn Error,
@@ -218,11 +231,12 @@ fn filters_see_the_original_level() {
     assert_eq!(output.take(), "DEBUG t: msg\n");
 }
 
-/// What a formatter can observe about an event, holding on to its metadata
+/// What a formatter can observe about an event
 #[derive(Clone, Default)]
 struct Spy(Arc<Mutex<Vec<Seen>>>);
 
 struct Seen {
+    #[cfg(feature = "i_really_want_memory_leak")]
     metadata: &'static Metadata<'static>,
     is_root: bool,
     is_contextual: bool,
@@ -241,6 +255,7 @@ where
         event: &Event<'_>,
     ) -> fmt::Result {
         self.0.lock().unwrap().push(Seen {
+            #[cfg(feature = "i_really_want_memory_leak")]
             metadata: event.metadata(),
             is_root: event.is_root(),
             is_contextual: event.is_contextual(),
@@ -261,23 +276,23 @@ fn spy(emit: impl FnOnce()) -> Vec<Seen> {
     seen
 }
 
+#[cfg(feature = "i_really_want_memory_leak")]
 #[test]
-fn metadata_outlives_the_event_and_is_reused() {
-    let emit = || {
-        for _ in 0..3 {
-            error!(target: "t", "msg");
-        }
-    };
-    let mut seen = spy(emit);
-    // Different formatters share the same metadata
-    seen.extend(spy(emit));
+fn leaked_metadata_outlives_the_event() {
+    let seen = spy(|| error!(target: "t", "msg"));
 
-    assert_eq!(seen.len(), 6);
     assert_eq!(seen[0].metadata.target(), "t");
     assert_eq!(*seen[0].metadata.level(), Level::WARN);
-    assert!(seen
-        .iter()
-        .all(|s| std::ptr::eq(s.metadata, seen[0].metadata)));
+}
+
+#[test]
+#[should_panic(expected = "event has 3 fields, but VISITOR_SIZE is 2")]
+fn too_many_fields() {
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(io::sink)
+        .map_event_format(|f| FixedEventFormatter::<2, _, _>::new(f, error_to_warn))
+        .finish();
+    with_default(subscriber, || error!(a = 1, b = 2, "msg"));
 }
 
 #[test]

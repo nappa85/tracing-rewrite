@@ -19,6 +19,18 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo +stable test --locked
       - run: cargo +stable test --locked --no-default-features
+      - run: cargo +stable test --locked --no-default-features --features alloc
+      - run: cargo +stable test --locked --no-default-features --features tracing_std
+      - run: cargo +stable test --locked --features i_really_want_memory_leak
+
+  no-std:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # A target without std, to be sure no dependency is using it
+      - run: rustup toolchain install stable --profile minimal --target thumbv7em-none-eabihf
+      - run: cargo +stable check --locked --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo +stable check --locked --no-default-features --features alloc,i_really_want_memory_leak --target thumbv7em-none-eabihf
 
   lint:
     runs-on: ubuntu-latest
